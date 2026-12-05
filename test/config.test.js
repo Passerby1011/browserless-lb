@@ -85,3 +85,63 @@ test('rejects a non-http Exa URL', () => {
     /EXA_URL must be a valid http\(s\) URL/,
   );
 });
+
+test('adds Exa balance defaults without changing existing behavior', () => {
+  const config = loadConfig({
+    EXA_KEYS: 'exa_a',
+    PROXY_AUTH_TOKEN: PROXY_TOKEN,
+  });
+
+  assert.equal(config.exaDashboardCookie, '');
+  assert.equal(config.exaServiceKey, '');
+  assert.equal(config.exaBalanceTimeoutMs, 10_000);
+  assert.equal(config.exaBalanceCacheMs, 60_000);
+  assert.equal(config.exaDashboardCreditsUrl.toString(), 'https://dashboard.exa.ai/api/get-credits');
+  assert.equal(config.exaTeamCreditsUrl.toString(), 'https://admin-api.exa.ai/team-management/credits');
+});
+
+test('parses Exa balance credentials and timing overrides', () => {
+  const config = loadConfig({
+    EXA_KEYS: 'exa_a',
+    PROXY_AUTH_TOKEN: PROXY_TOKEN,
+    EXA_DASHBOARD_COOKIE: '  sid=fake_cookie; theme=dark  ',
+    EXA_SERVICE_KEY: '  fake_service_key  ',
+    USAGE_TIMEOUT_SECONDS: '9',
+    EXA_BALANCE_TIMEOUT_SECONDS: '4',
+    EXA_BALANCE_CACHE_SECONDS: '0',
+  });
+
+  assert.equal(config.exaDashboardCookie, 'sid=fake_cookie; theme=dark');
+  assert.equal(config.exaServiceKey, 'fake_service_key');
+  assert.equal(config.exaBalanceTimeoutMs, 4_000);
+  assert.equal(config.exaBalanceCacheMs, 0);
+});
+
+test('falls back to USAGE_TIMEOUT_SECONDS for the balance timeout', () => {
+  const config = loadConfig({
+    EXA_KEYS: 'exa_a',
+    PROXY_AUTH_TOKEN: PROXY_TOKEN,
+    USAGE_TIMEOUT_SECONDS: '7',
+  });
+
+  assert.equal(config.exaBalanceTimeoutMs, 7_000);
+});
+
+test('rejects negative Exa balance timing values', () => {
+  assert.throws(
+    () => loadConfig({
+      EXA_KEYS: 'exa_a',
+      PROXY_AUTH_TOKEN: PROXY_TOKEN,
+      EXA_BALANCE_TIMEOUT_SECONDS: '-1',
+    }),
+    /EXA_BALANCE_TIMEOUT_SECONDS must be a non-negative integer/,
+  );
+  assert.throws(
+    () => loadConfig({
+      EXA_KEYS: 'exa_a',
+      PROXY_AUTH_TOKEN: PROXY_TOKEN,
+      EXA_BALANCE_CACHE_SECONDS: '-5',
+    }),
+    /EXA_BALANCE_CACHE_SECONDS must be a non-negative integer/,
+  );
+});

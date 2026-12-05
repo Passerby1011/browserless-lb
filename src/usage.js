@@ -1,5 +1,6 @@
 import http from 'node:http';
 import https from 'node:https';
+import { fetchExaBalance } from './exa-balance.js';
 
 function clientFor(url) {
   return url.protocol === 'https:' ? https : http;
@@ -70,4 +71,50 @@ export async function fetchUsageForKey(key, { url, timeoutMs = 10_000, cacheMs =
 
 export function fetchUsageForKeys(keys, options) {
   return Promise.all(keys.map((key) => fetchUsageForKey(key.value, options)));
+}
+
+export function exaUsagePayload(exaPool, balance) {
+  const payload = {
+    configured: Boolean(exaPool),
+    keys: exaPool
+      ? exaPool.statusWithStats().map((entry) => ({
+        id: entry.id,
+        masked: maskKey(exaPool.keys[entry.id].value),
+        coolingDown: entry.coolingDown,
+        cooldownRemainingMs: entry.cooldownRemainingMs,
+        stats: entry.stats,
+      }))
+      : [],
+  };
+
+  // Keep the legacy shape when Exa is entirely unconfigured. Once either Exa
+  // keys or balance credentials exist, attach the unified balance object.
+  if (exaPool || (balance && balance.configured)) payload.balance = balance;
+  return payload;
+}
+
+export async function buildUsagePayload({ browserlessPool, exaPool, config }) {
+  const resultsPromise = fetchUsageForKeys(browserlessPool ? browserlessPool.keys : [], {
+    url: config.usageApiUrl ?? new URL('https://api.browserless.io/v1/account/usage'),
+    timeoutMs: config.usageTimeoutMs ?? 10_000,
+    cacheMs: config.usageCacheMs ?? 30_000,
+  });
+  // Balance lookups never throw, and running both in parallel keeps /usage
+  // latency at Browserless usage time instead of adding up to two timeouts.
+  const balancePromise = fetchExaBalance(config);
+  const [results, balance] = await Promise.all([resultsPromise, balancePromise]);
+
+  return {
+    generatedAt: new Date().toISOString(),
+    keys: browserlessPool
+      ? browserlessPool.keys.map((key, index) => ({
+        id: key.id,
+        masked: maskKey(key.value),
+        coolingDown: key.cooldownUntil > Date.now(),
+        cooldownRemainingMs: Math.max(0, key.cooldownUntil - Date.now()),
+        usage: results[index] ?? { ok: false, error: 'no result' },
+      }))
+      : [],
+    exa: exaUsagePayload(exaPool, balance),
+  };
 }

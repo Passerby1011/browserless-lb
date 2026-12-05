@@ -58,6 +58,7 @@ export function loadConfig(env = process.env) {
   const maxRetries = positiveInt(env.MAX_RETRIES, 2, 'MAX_RETRIES');
   const cooldownSeconds = positiveInt(env.COOLDOWN_SECONDS, 30, 'COOLDOWN_SECONDS');
   const upstreamTimeoutSeconds = positiveInt(env.UPSTREAM_TIMEOUT_SECONDS, 120, 'UPSTREAM_TIMEOUT_SECONDS');
+  const usageTimeoutSeconds = positiveInt(env.USAGE_TIMEOUT_SECONDS, 10, 'USAGE_TIMEOUT_SECONDS');
 
   return {
     port: positiveInt(env.PORT, 3000, 'PORT'),
@@ -69,7 +70,7 @@ export function loadConfig(env = process.env) {
     upstreamTimeoutMs: upstreamTimeoutSeconds * 1000,
     maxRequestBodyBytes: positiveInt(env.MAX_REQUEST_BODY_MB, 32, 'MAX_REQUEST_BODY_MB') * 1024 * 1024,
     usageApiUrl,
-    usageTimeoutMs: positiveInt(env.USAGE_TIMEOUT_SECONDS, 10, 'USAGE_TIMEOUT_SECONDS') * 1000,
+    usageTimeoutMs: usageTimeoutSeconds * 1000,
     usageCacheMs: positiveInt(env.USAGE_CACHE_SECONDS, 30, 'USAGE_CACHE_SECONDS') * 1000,
     exaKeys,
     exaUrl,
@@ -80,5 +81,25 @@ export function loadConfig(env = process.env) {
       upstreamTimeoutSeconds,
       'EXA_UPSTREAM_TIMEOUT_SECONDS',
     ) * 1000,
+    exaDashboardCookie: String(env.EXA_DASHBOARD_COOKIE ?? '').trim(),
+    exaServiceKey: String(env.EXA_SERVICE_KEY ?? '').trim(),
+    exaBalanceTimeoutMs: positiveInt(
+      env.EXA_BALANCE_TIMEOUT_SECONDS,
+      usageTimeoutSeconds,
+      'EXA_BALANCE_TIMEOUT_SECONDS',
+    ) * 1000,
+    exaBalanceCacheMs: positiveInt(env.EXA_BALANCE_CACHE_SECONDS, 60, 'EXA_BALANCE_CACHE_SECONDS') * 1000,
+    // These URLs are fixed defaults. Tests build config objects directly to point
+    // them at local stubs; there are deliberately no environment overrides.
+    exaDashboardCreditsUrl: parseHttpUrl(
+      undefined,
+      'exaDashboardCreditsUrl',
+      'https://dashboard.exa.ai/api/get-credits',
+    ),
+    exaTeamCreditsUrl: parseHttpUrl(
+      undefined,
+      'exaTeamCreditsUrl',
+      'https://admin-api.exa.ai/team-management/credits',
+    ),
   };
 }

@@ -1,5 +1,45 @@
+function escapeHtml(value) {
+  return String(value).replace(/[&<>"']/g, (c) => (
+    { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]
+  ));
+}
+
+function formatUsd(value) {
+  return Number.isFinite(value) ? `$${value.toFixed(2)}` : '$—';
+}
+
+function formatExpiring(item) {
+  const amount = item && Number.isFinite(item.amountUsd) ? `$${item.amountUsd.toFixed(2)}` : '$—';
+  const expires = item && typeof item.expiresAt === 'string' && item.expiresAt
+    ? item.expiresAt.slice(0, 10)
+    : '—';
+  return `${amount} @ ${expires}`;
+}
+
+function balanceBlock(balance) {
+  if (!balance || balance.configured !== true) {
+    return '<p class="note">未配置 Exa 余额查询。设置 <code>EXA_DASHBOARD_COOKIE</code> 或 <code>EXA_SERVICE_KEY</code>。</p>';
+  }
+  if (!balance.ok) {
+    return '<p class="bad">余额读取失败：' + escapeHtml(balance.error || '未知错误') + '</p>';
+  }
+
+  const source = balance.source === 'dashboard'
+    ? 'Dashboard 会话'
+    : balance.source === 'team-management' ? 'Team Management API' : '未知来源';
+  const parts = [
+    '<p class="ok">余额 ' + escapeHtml(formatUsd(balance.creditsUsd)) + ' · 来源：' + escapeHtml(source) + '</p>',
+  ];
+  const expiring = Array.isArray(balance.expiringCredits) ? balance.expiringCredits : [];
+  if (expiring.length > 0) {
+    parts.push('<p class="note">到期：' + escapeHtml(expiring.map(formatExpiring).join('；')) + '</p>');
+  }
+  return parts.join('');
+}
+
 export function renderUsagePage(options = {}) {
   const exaConfigured = Boolean(options.exaConfigured);
+  const initialBalance = balanceBlock(options.balance);
   return `<!doctype html>
 <html lang="zh-CN">
 <head>
@@ -29,8 +69,8 @@ export function renderUsagePage(options = {}) {
   <div id="keys"></div>
   <p class="note">用量来自 Browserless 账号级 Usage API（默认 <code>api.browserless.io/v1/account/usage</code>）。同一账号下的多个 Key 会显示相同的用量。</p>
   <h2>Exa</h2>
-  <p class="note">Exa 无公开用量接口，计数为代理进程内统计，重启清零；Vercel 多实例各自统计。</p>
-  <div id="exa">${exaConfigured ? '' : '<p class="note">未配置 Exa。设置 <code>EXA_KEYS</code> 后会出现 Exa Key 分区。</p>'}</div>
+  <p class="note">Exa 无公开用量接口，计数为代理进程内统计，重启清零；Vercel 多实例各自统计。余额来自 Team Management / Billing 会话，可能滞后最多 5 分钟；不是每个 Key 独立余额。</p>
+  <div id="exa">${initialBalance}${exaConfigured ? '' : '<p class="note">未配置 Exa。设置 <code>EXA_KEYS</code> 后会出现 Exa Key 分区。</p>'}</div>
   <script>
     const token = new URLSearchParams(location.search).get('token');
     if (!token) {
@@ -53,6 +93,36 @@ export function renderUsagePage(options = {}) {
         return String(value).replace(/[&<>"']/g, (c) => (
           { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]
         ));
+      }
+
+      function usd(value) {
+        return Number.isFinite(value) ? '$' + value.toFixed(2) : '$—';
+      }
+
+      function expiringText(item) {
+        const amount = item && Number.isFinite(item.amountUsd) ? '$' + item.amountUsd.toFixed(2) : '$—';
+        const expires = item && typeof item.expiresAt === 'string' && item.expiresAt
+          ? item.expiresAt.slice(0, 10)
+          : '—';
+        return amount + ' @ ' + expires;
+      }
+
+      function balanceBlock(balance) {
+        if (!balance || balance.configured !== true) {
+          return '<p class="note">未配置 Exa 余额查询。设置 <code>EXA_DASHBOARD_COOKIE</code> 或 <code>EXA_SERVICE_KEY</code>。</p>';
+        }
+        if (!balance.ok) {
+          return '<p class="bad">余额读取失败：' + esc(balance.error || '未知错误') + '</p>';
+        }
+        const source = balance.source === 'dashboard'
+          ? 'Dashboard 会话'
+          : balance.source === 'team-management' ? 'Team Management API' : '未知来源';
+        let html = '<p class="ok">余额 ' + esc(usd(balance.creditsUsd)) + ' · 来源：' + esc(source) + '</p>';
+        const expiring = Array.isArray(balance.expiringCredits) ? balance.expiringCredits : [];
+        if (expiring.length > 0) {
+          html += '<p class="note">到期：' + esc(expiring.map(expiringText).join('；')) + '</p>';
+        }
+        return html;
       }
 
       function usageFields(json) {
@@ -89,7 +159,8 @@ export function renderUsagePage(options = {}) {
         const exa = data.exa || { configured: false, keys: [] };
         const exaBox = document.getElementById('exa');
         if (!exa.configured) {
-          exaBox.innerHTML = '<p class="note">未配置 Exa。设置 <code>EXA_KEYS</code> 后会出现 Exa Key 分区。</p>';
+          exaBox.innerHTML = balanceBlock(exa.balance) +
+            '<p class="note">未配置 Exa。设置 <code>EXA_KEYS</code> 后会出现 Exa Key 分区。</p>';
         } else {
           const exaRows = exa.keys.map((k) => {
             const s = k.stats || {};
@@ -109,7 +180,7 @@ export function renderUsagePage(options = {}) {
               '<td>' + lastError + '</td>' +
               '</tr>';
           }).join('');
-          exaBox.innerHTML =
+          exaBox.innerHTML = balanceBlock(exa.balance) +
             '<table><thead><tr><th>#</th><th>Key</th><th>状态</th><th>尝试</th><th>成功</th><th>失败</th><th>最后状态</th><th>最后错误</th></tr></thead>' +
             '<tbody>' + exaRows + '</tbody></table>';
         }

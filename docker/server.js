@@ -4,16 +4,9 @@ import { loadConfig } from '../src/config.js';
 import { KeyPool } from '../src/scheduler.js';
 import { forwardHttp, forwardWebSocket, readBody, resolveRoute } from '../src/proxy.js';
 import { isAuthorized, sendUnauthorized, unauthorizedSocket } from '../src/auth.js';
-import { fetchUsageForKeys, maskKey } from '../src/usage.js';
+import { buildUsagePayload } from '../src/usage.js';
+import { fetchExaBalance } from '../src/exa-balance.js';
 import { renderUsagePage } from '../src/ui.js';
-
-function usageDefaults(config) {
-  return {
-    url: config.usageApiUrl ?? new URL('https://api.browserless.io/v1/account/usage'),
-    timeoutMs: config.usageTimeoutMs ?? 10_000,
-    cacheMs: config.usageCacheMs ?? 30_000,
-  };
-}
 
 function sendJson(response, statusCode, payload) {
   const body = Buffer.from(JSON.stringify(payload));
@@ -32,40 +25,6 @@ function sendHtml(response, html) {
     'content-length': Buffer.byteLength(html),
   });
   response.end(html);
-}
-
-function exaUsagePayload(exaPool) {
-  if (!exaPool) return { configured: false, keys: [] };
-  return {
-    configured: true,
-    keys: exaPool.statusWithStats().map((entry) => ({
-      id: entry.id,
-      masked: maskKey(exaPool.keys[entry.id].value),
-      coolingDown: entry.coolingDown,
-      cooldownRemainingMs: entry.cooldownRemainingMs,
-      stats: entry.stats,
-    })),
-  };
-}
-
-async function usagePayload(browserlessPool, exaPool, config) {
-  const results = await fetchUsageForKeys(
-    browserlessPool ? browserlessPool.keys : [],
-    usageDefaults(config),
-  );
-  return {
-    generatedAt: new Date().toISOString(),
-    keys: browserlessPool
-      ? browserlessPool.keys.map((key, index) => ({
-        id: key.id,
-        masked: maskKey(key.value),
-        coolingDown: key.cooldownUntil > Date.now(),
-        cooldownRemainingMs: Math.max(0, key.cooldownUntil - Date.now()),
-        usage: results[index] ?? { ok: false, error: 'no result' },
-      }))
-      : [],
-    exa: exaUsagePayload(exaPool),
-  };
 }
 
 export function createServer(config, logger = console) {
@@ -92,13 +51,14 @@ export function createServer(config, logger = console) {
     }
 
     if ((requestPath === '/ui' || requestPath === '/') && request.method === 'GET') {
-      sendHtml(response, renderUsagePage({ exaConfigured: Boolean(exaPool) }));
+      const balance = await fetchExaBalance(config);
+      sendHtml(response, renderUsagePage({ exaConfigured: Boolean(exaPool), balance }));
       return;
     }
 
     if ((requestPath === '/api/usage' || requestPath === '/usage') && request.method === 'GET') {
       try {
-        sendJson(response, 200, await usagePayload(browserlessPool, exaPool, config));
+        sendJson(response, 200, await buildUsagePayload({ browserlessPool, exaPool, config }));
       } catch (error) {
         sendJson(response, error.statusCode ?? 502, { error: error.message });
       }

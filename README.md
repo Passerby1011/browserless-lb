@@ -48,8 +48,30 @@ MAX_REQUEST_BODY_MB=32
 | `EXA_MAX_RETRIES` | 否 | `MAX_RETRIES` | 首次失败后的重试次数 |
 | `EXA_COOLDOWN_SECONDS` | 否 | `COOLDOWN_SECONDS` | 失败 Key 冷却秒数 |
 | `EXA_UPSTREAM_TIMEOUT_SECONDS` | 否 | `UPSTREAM_TIMEOUT_SECONDS` | 单次上游超时秒数 |
+| `EXA_DASHBOARD_COOKIE` | 否 | 空 | Exa Billing 控制台 Cookie 原文；只放 `.env`，会过期 |
+| `EXA_SERVICE_KEY` | 否 | 空 | Team Management service key；需团队开通 |
+| `EXA_BALANCE_TIMEOUT_SECONDS` | 否 | `USAGE_TIMEOUT_SECONDS` | 单次余额查询超时秒数 |
+| `EXA_BALANCE_CACHE_SECONDS` | 否 | `60` | 余额结果缓存秒数 |
 
 Exa 请求统一使用 `x-api-key` 请求头鉴权。客户端带来的 `authorization` 与 `x-api-key` 会先被删除，再注入代理选中的 Exa Key。
+
+### 余额查询
+
+`/usage`、`/api/usage` 和 `/ui` 会尽力读取 Exa 团队余额，优先级如下：
+
+1. 配置 `EXA_DASHBOARD_COOKIE` 时，先请求 `GET https://dashboard.exa.ai/api/get-credits`，余额按 `(orbCreditsInCents - orbInvoiceDebt) / 100` 计算为美元。
+2. 控制台请求失败（HTTP 错误、超时、网络错误、JSON 解析失败或字段缺失）且配置了 `EXA_SERVICE_KEY` 时，回退 `GET https://admin-api.exa.ai/team-management/credits`，请求头为 `x-api-key`。
+
+两种凭据都配置时，控制台成功就不会请求 Team Management。`/usage` 的 `exa.balance` 会返回 `source`、`creditsUsd`、`expiringCredits`、`generatedAt`、`fetchedAt` 和 `error`。
+
+注意事项：
+
+- 这是“尽力而为”：`dashboard.exa.ai/api/get-credits` 是控制台内部接口，不是公开 API，可能随控制台改版变化；Cookie 会过期。
+- Cookie 只放 `.env`，不要写进源码、镜像或 Git；控制台会话过期后需要手动更换。
+- Team Management API 需团队开通，service key 在 Exa 控制台 API keys 页的 Service keys 标签创建；普通账号可能没有该能力。
+- 团队余额可能滞后最多 5 分钟，且不是每个 Key 的独立余额。
+- 余额查询失败只写入 `balance.error`，不影响 `/usage` 的 200、Browserless 用量查询或 `/exa/*` 转发。
+- 余额结果按 `EXA_BALANCE_CACHE_SECONDS`（默认 60 秒）缓存在单个进程内；Vercel 多实例可能显示不同余额。
 
 ### 路径路由
 
@@ -79,7 +101,7 @@ curl -X POST "http://localhost:3000/exa/search?token=YOUR_PROXY_AUTH_TOKEN" \
 - Exa 可重试状态码：`408/425/429/500/502/503/504`，以及表示 Key 不可用的 `401/402/403`。失败 Key 进入冷却，换下一把 Key 重试；全部失败后透传最后一次上游响应。
 - `400/404/410/422` 等不重试，状态码和响应体原样透传。已下线的 `/research/*` 返回 `410` 时同样原样返回。
 - `POST /findSimilar` 已被 Exa 官方废弃，请改用 `POST /search` 的描述性 `query`。
-- Exa 没有公开的账号用量接口。`/usage` 与 `/ui` 中的 Exa 计数来自代理进程内统计，重启清零；Vercel 多实例部署时各自统计，不保证全局一致。
+- Exa 没有公开的按 Key 用量接口。转发计数仍是代理进程内统计，重启清零；Vercel 多实例部署时各自统计，不保证全局一致。团队余额可以通过 Billing 控制台会话或 Team Management API 查询，但不是每个 Key 独立余额。
 - WebSocket 只支持 Browserless。`/exa/*` 的 Upgrade 请求返回 `501` 并关闭连接。
 - Vercel 函数最大执行时间为 60 秒，长时间 Exa 请求仍受此限制。
 
@@ -151,17 +173,46 @@ GET http://localhost:3000/api/usage?token=YOUR_PROXY_AUTH_TOKEN
       "cooldownRemainingMs": 0,
       "usage": { "ok": true, "json": { "units": { "consumed": 5, "total": 100 } }, "statusCode": 200, "raw": "..." }
     }
-  ]
+  ],
+  "exa": {
+    "configured": true,
+    "keys": [
+      {
+        "id": 0,
+        "masked": "exa_****1234",
+        "coolingDown": false,
+        "cooldownRemainingMs": 0,
+        "stats": {
+          "attempts": 0, "successes": 0, "failures": 0,
+          "lastStatusCode": null, "lastError": null,
+          "lastUsedAt": null, "lastFailureAt": null
+        }
+      }
+    ],
+    "balance": {
+      "configured": true,
+      "ok": true,
+      "source": "dashboard",
+      "creditsUsd": 11.92,
+      "expiringCredits": [
+        { "amountUsd": 10, "expiresAt": "2027-01-01T00:00:00.000Z" }
+      ],
+      "generatedAt": null,
+      "fetchedAt": "2026-08-12T00:00:00.000Z",
+      "error": null
+    }
+  }
 }
 ```
 
 `masked` 是脱敏后的 Key（完整 Key 不会返回给浏览器）；`usage.json` 会过滤掉响应中的 token/secret 字段。
 
-配置 Exa 后，`/usage` 还会返回 `exa` 分区：`{ "configured": true, "keys": [{ "id", "masked", "coolingDown", "cooldownRemainingMs", "stats": { "attempts", "successes", "failures", "lastStatusCode", "lastError", "lastUsedAt", "lastFailureAt" } }] }`。未配置时返回 `{ "configured": false, "keys": [] }`，顶层 Browserless `keys` 形状不变。
+配置 Exa 后，`/usage` 还会返回 `exa` 分区：`{ "configured": true, "keys": [{ "id", "masked", "coolingDown", "cooldownRemainingMs", "stats" }], "balance": { "configured", "ok", "source", "creditsUsd", "expiringCredits", "generatedAt", "fetchedAt", "error" } }`。`source` 为 `dashboard` 或 `team-management`；未配置任何余额凭据时 `configured` 为 `false`。未配置 Exa 时返回 `{ "configured": false, "keys": [] }`，顶层 Browserless `keys` 形状不变。
 
 - 用量默认查询 `https://api.browserless.io/v1/account/usage`，可用 `USAGE_API_URL` 覆盖（例如本地测试时指向假上游）。
 - 每次刷新会为每个 Key 各调用一次 Usage API，结果按 `USAGE_CACHE_SECONDS`（默认 30 秒）缓存，避免频繁刷新打爆账号接口。
 - **注意：Usage API 是账号级的**。如果多个 Key 属于同一个 Browserless 账号，它们显示的是同一份用量；只有不同账号的 Key 才有独立的用量和配额。
+- Exa 余额查询默认 60 秒缓存；单次查询超时默认回退 `USAGE_TIMEOUT_SECONDS`（默认 10 秒）。控制台失败后最多再等一次 Team Management 超时。
 
 ## Vercel 部署
 
@@ -216,6 +267,10 @@ EXA_URL
 EXA_MAX_RETRIES
 EXA_COOLDOWN_SECONDS
 EXA_UPSTREAM_TIMEOUT_SECONDS
+EXA_BALANCE_TIMEOUT_SECONDS
+EXA_BALANCE_CACHE_SECONDS
+EXA_DASHBOARD_COOKIE
+EXA_SERVICE_KEY
 ```
 
 Vercel 部署后可直接沿用 Browserless 原始路径；`/api` 前缀也兼容：
@@ -241,8 +296,7 @@ Vercel 函数默认最大执行时间配置为 60 秒。建议在 Vercel 中将 
 - Vercel 不支持长期 WebSocket `upgrade`；`/chrome`、`/chrome/playwright` 等 CDP WebSocket 请求，以及依赖 Browserless 浏览器会话的客户端，必须使用 Docker 部署。
 - 官方 `browserless` npm SDK 通过 WebSocket/CDP 连接浏览器（`puppeteer.connect` / `browserless.crawl` 等），不能跑在 Vercel 上。使用该 SDK 的客户端必须把地址指向 Docker 版本，例如 `http://<docker-host>:3000`，而不是 Vercel 域名。
 - `GET /content` 不是 Browserless REST API。`/content` 必须使用 `POST` 并传递 JSON 请求体，例如 `{ "url": "https://example.com" }`。
-- Key 轮询状态保存在函数实例内存中。Vercel 冷启动或多实例扩容后，不能保证全局严格轮询，但每个实例会正常执行冷却和重试。
-- Vercel 入口要求 `?token=PROXY_AUTH_TOKEN`。请使用足够长的随机值，并通过 HTTPS 调用，避免 Token 泄露。
+- Key 轮询状态和 Exa 余额缓存保存在函数实例内存中。Vercel 冷启动、多实例扩容或滚动发布后，不能保证全局严格轮询或相同余额，但每个实例会正常执行冷却、重试和余额回退。
 
 ## GitHub Actions / GHCR
 
