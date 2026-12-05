@@ -1,25 +1,96 @@
 import http from 'node:http';
 import https from 'node:https';
 
-const RETRYABLE_STATUS_CODES = new Set([408, 425, 429, 500, 502, 503, 504]);
+const BROWSERLESS_RETRYABLE_STATUS_CODES = new Set([408, 425, 429, 500, 502, 503, 504]);
+const EXA_RETRYABLE_STATUS_CODES = new Set([401, 402, 403, 408, 425, 429, 500, 502, 503, 504]);
+// Kept as the default export name for backwards compatibility.
+const RETRYABLE_STATUS_CODES = BROWSERLESS_RETRYABLE_STATUS_CODES;
+const EXA_PREFIX = '/exa';
+const BROWSERLESS_PREFIX = '/browserless';
 
 function clientFor(url) {
   return url.protocol === 'https:' ? https : http;
 }
 
+export function resolveRoute(requestUrl) {
+  const incoming = new URL(requestUrl || '/', 'http://browserless-lb.local');
+  const pathname = incoming.pathname;
+
+  if (pathname === EXA_PREFIX || pathname === `${EXA_PREFIX}/`) {
+    return {
+      service: 'exa',
+      pathname: null,
+      search: incoming.search,
+      invalid: true,
+      message: 'Use /exa/search, /exa/contents, /exa/answer, or another Exa endpoint',
+    };
+  }
+
+  if (pathname.startsWith(`${EXA_PREFIX}/`)) {
+    return {
+      service: 'exa',
+      pathname: pathname.slice(EXA_PREFIX.length),
+      search: incoming.search,
+      invalid: false,
+    };
+  }
+
+  if (pathname === BROWSERLESS_PREFIX || pathname === `${BROWSERLESS_PREFIX}/`) {
+    return {
+      service: 'browserless',
+      pathname: null,
+      search: incoming.search,
+      invalid: true,
+      message: 'Use /browserless/scrape, /browserless/content, or another Browserless endpoint',
+    };
+  }
+
+  if (pathname.startsWith(`${BROWSERLESS_PREFIX}/`)) {
+    return {
+      service: 'browserless',
+      pathname: pathname.slice(BROWSERLESS_PREFIX.length),
+      search: incoming.search,
+      invalid: false,
+    };
+  }
+
+  return {
+    service: 'browserless',
+    pathname,
+    search: incoming.search,
+    invalid: false,
+  };
+}
+
+function joinedPath(baseUrl, pathname) {
+  const basePath = baseUrl.pathname.replace(/\/$/, '');
+  return `${basePath}${pathname}` || '/';
+}
+
 export function targetUrl(baseUrl, requestUrl, key) {
   const incoming = new URL(requestUrl, 'http://browserless-lb.local');
   const target = new URL(baseUrl.toString());
-  const basePath = target.pathname.replace(/\/$/, '');
-  target.pathname = `${basePath}${incoming.pathname}` || '/';
+  target.pathname = joinedPath(target, incoming.pathname);
   target.search = incoming.search;
   target.searchParams.delete('token');
   target.searchParams.set('token', key);
   return target;
 }
 
+export function exaTargetUrl(baseUrl, route) {
+  const target = new URL(baseUrl.toString());
+  target.pathname = joinedPath(target, route.pathname);
+  target.search = route.search;
+  target.searchParams.delete('token');
+  return target;
+}
+
 export function isRetryableStatus(statusCode) {
   return RETRYABLE_STATUS_CODES.has(statusCode);
+}
+
+export function isExaRetryableStatus(statusCode) {
+  return EXA_RETRYABLE_STATUS_CODES.has(statusCode);
 }
 
 export function readBody(request, maxBytes) {
@@ -40,11 +111,24 @@ export function readBody(request, maxBytes) {
   });
 }
 
-function requestOptions(target, request, key, body) {
+function stripHeader(headers, name) {
+  const target = name.toLowerCase();
+  for (const key of Object.keys(headers)) {
+    if (key.toLowerCase() === target) delete headers[key];
+  }
+}
+
+function requestOptions(target, request, key, body, service) {
   const headers = { ...request.headers };
-  delete headers.host;
-  delete headers.connection;
+  stripHeader(headers, 'host');
+  stripHeader(headers, 'connection');
+  stripHeader(headers, 'transfer-encoding');
+  if (service === 'exa') {
+    stripHeader(headers, 'authorization');
+    stripHeader(headers, 'x-api-key');
+  }
   if (body !== undefined) headers['content-length'] = body.length;
+  if (service === 'exa') headers['x-api-key'] = key;
   return {
     protocol: target.protocol,
     hostname: target.hostname,
@@ -96,9 +180,40 @@ function wait(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-export async function forwardHttp({ request, response, body, pool, config, logger = console }) {
+function serviceDetails(service, config) {
+  if (service === 'exa') {
+    return {
+      label: 'Exa',
+      baseUrl: config.exaUrl ?? new URL('https://api.exa.ai'),
+      maxRetries: config.exaMaxRetries ?? config.maxRetries ?? 0,
+      upstreamTimeoutMs: config.exaUpstreamTimeoutMs ?? config.upstreamTimeoutMs ?? 120_000,
+      retryable: isExaRetryableStatus,
+    };
+  }
+  return {
+    label: 'Browserless',
+    baseUrl: config.browserlessUrl,
+    maxRetries: config.maxRetries ?? 0,
+    upstreamTimeoutMs: config.upstreamTimeoutMs ?? 120_000,
+    retryable: isRetryableStatus,
+  };
+}
+
+export async function forwardHttp({ request, response, body, pool, config, logger = console, route }) {
+  const resolved = route ?? resolveRoute(request.url);
+  const details = serviceDetails(resolved.service, config);
+
+  if (resolved.invalid) {
+    sendJson(response, 404, { error: resolved.message });
+    return;
+  }
+  if (!pool) {
+    sendJson(response, 503, { error: `${details.label} is not configured` });
+    return;
+  }
+
   let lastFailure = null;
-  for (let attempt = 0; attempt <= config.maxRetries; attempt += 1) {
+  for (let attempt = 0; attempt <= details.maxRetries; attempt += 1) {
     let key = pool.pick();
     if (!key) {
       const delay = pool.nextAvailableDelay();
@@ -106,58 +221,83 @@ export async function forwardHttp({ request, response, body, pool, config, logge
       key = pool.pick();
     }
     if (!key) {
-      sendJson(response, 503, { error: 'No Browserless key is available' });
+      sendJson(response, 503, { error: `No ${details.label} key is available` });
       return;
     }
 
     try {
-      const result = await forwardHttpOnce({ request, response, body, key, config });
+      const result = await forwardHttpOnce({
+        request,
+        response,
+        body,
+        key,
+        config,
+        route: resolved,
+        details,
+      });
       if (result.retryable) {
-        pool.markFailure(key);
+        pool.markFailure(key, Date.now(), {
+          statusCode: result.statusCode,
+          error: `HTTP ${result.statusCode}`,
+        });
         lastFailure = result;
-        logger.warn?.(`Browserless key ${key.id} returned ${result.statusCode}; cooling down`);
-        if (attempt < config.maxRetries) continue;
+        logger.warn?.(`${details.label} key ${key.id} returned ${result.statusCode}; cooling down`);
+        if (attempt < details.maxRetries) continue;
         sendBufferedResponse(result.upstreamResponse, result.body, response);
         return;
       }
-      pool.markSuccess(key);
+      pool.markSuccess(key, Date.now(), { statusCode: result.statusCode });
       return;
     } catch (error) {
-      pool.markFailure(key);
+      pool.markFailure(key, Date.now(), { error: error.message });
       lastFailure = error;
-      logger.warn?.(`Browserless key ${key.id} failed: ${error.message}; cooling down`);
-      if (attempt >= config.maxRetries) break;
+      logger.warn?.(`${details.label} key ${key.id} failed: ${error.message}; cooling down`);
+      if (attempt >= details.maxRetries) break;
     }
   }
 
   sendJson(response, 502, {
-    error: 'Browserless request failed after retries',
+    error: `${details.label} request failed after retries`,
     detail: lastFailure?.message ?? 'unknown upstream error',
   });
 }
 
-function forwardHttpOnce({ request, response, body, key, config }) {
-  const target = targetUrl(config.browserlessUrl, request.url, key.value);
+function forwardHttpOnce({ request, response, body, key, config, route, details }) {
+  const target = route.service === 'exa'
+    ? exaTargetUrl(details.baseUrl, route)
+    : targetUrl(details.baseUrl, `${route.pathname}${route.search}`, key.value);
   const client = clientFor(target);
   return new Promise((resolve, reject) => {
-    const upstreamRequest = client.request(requestOptions(target, request, key.value, body), async (upstreamResponse) => {
-      if (isRetryableStatus(upstreamResponse.statusCode)) {
-        try {
-          const responseBody = await collectResponse(upstreamResponse);
-          resolve({ retryable: true, statusCode: upstreamResponse.statusCode, upstreamResponse, body: responseBody });
-        } catch (error) {
-          reject(error);
+    const upstreamRequest = client.request(
+      requestOptions(target, request, key.value, body, route.service),
+      async (upstreamResponse) => {
+        if (details.retryable(upstreamResponse.statusCode)) {
+          try {
+            const responseBody = await collectResponse(upstreamResponse);
+            resolve({
+              retryable: true,
+              statusCode: upstreamResponse.statusCode,
+              upstreamResponse,
+              body: responseBody,
+            });
+          } catch (error) {
+            reject(error);
+          }
+          return;
         }
-        return;
-      }
 
-      response.writeHead(upstreamResponse.statusCode, upstreamResponse.statusMessage, responseHeaders(upstreamResponse.headers));
-      upstreamResponse.pipe(response);
-      upstreamResponse.on('error', () => resolve({ retryable: false }));
-      upstreamResponse.on('end', () => resolve({ retryable: false }));
-    });
+        response.writeHead(
+          upstreamResponse.statusCode,
+          upstreamResponse.statusMessage,
+          responseHeaders(upstreamResponse.headers),
+        );
+        upstreamResponse.pipe(response);
+        upstreamResponse.on('error', () => resolve({ retryable: false, statusCode: upstreamResponse.statusCode }));
+        upstreamResponse.on('end', () => resolve({ retryable: false, statusCode: upstreamResponse.statusCode }));
+      },
+    );
 
-    upstreamRequest.setTimeout(config.upstreamTimeoutMs, () => {
+    upstreamRequest.setTimeout(details.upstreamTimeoutMs, () => {
       upstreamRequest.destroy(new Error('Upstream request timed out'));
     });
     upstreamRequest.on('error', reject);
@@ -186,7 +326,21 @@ function writeRawResponse(socket, response, body) {
   socket.end();
 }
 
-export async function forwardWebSocket({ request, socket, head, pool, config, logger = console }) {
+export async function forwardWebSocket({ request, socket, head, pool, config, logger = console, route }) {
+  const resolved = route ?? resolveRoute(request.url);
+  if (resolved.service === 'exa') {
+    socket.end('HTTP/1.1 501 Not Implemented\r\nConnection: close\r\nContent-Length: 0\r\n\r\n');
+    return;
+  }
+  if (resolved.invalid) {
+    socket.end('HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n');
+    return;
+  }
+  if (!pool) {
+    socket.end('HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nContent-Length: 0\r\n\r\n');
+    return;
+  }
+
   let lastFailure = null;
   for (let attempt = 0; attempt <= config.maxRetries; attempt += 1) {
     let key = pool.pick();
@@ -201,19 +355,22 @@ export async function forwardWebSocket({ request, socket, head, pool, config, lo
     }
 
     try {
-      const result = await forwardWebSocketOnce({ request, socket, head, key, config });
+      const result = await forwardWebSocketOnce({ request, socket, head, key, config, route: resolved });
       if (result.retryable) {
-        pool.markFailure(key);
+        pool.markFailure(key, Date.now(), {
+          statusCode: result.statusCode,
+          error: `HTTP ${result.statusCode}`,
+        });
         lastFailure = result;
         logger.warn?.(`Browserless key ${key.id} returned ${result.statusCode}; cooling down`);
         if (attempt < config.maxRetries) continue;
         writeRawResponse(socket, result.upstreamResponse, result.body);
         return;
       }
-      pool.markSuccess(key);
+      pool.markSuccess(key, Date.now(), { statusCode: result.statusCode });
       return;
     } catch (error) {
-      pool.markFailure(key);
+      pool.markFailure(key, Date.now(), { error: error.message });
       lastFailure = error;
       logger.warn?.(`Browserless key ${key.id} failed: ${error.message}; cooling down`);
       if (attempt >= config.maxRetries) break;
@@ -223,14 +380,16 @@ export async function forwardWebSocket({ request, socket, head, pool, config, lo
   socket.end(`HTTP/1.1 502 Bad Gateway\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n${JSON.stringify({ error: 'Browserless WebSocket failed after retries', detail: lastFailure?.message ?? 'unknown upstream error' })}`);
 }
 
-function forwardWebSocketOnce({ request, socket, head, key, config }) {
-  const target = targetUrl(config.browserlessUrl, request.url, key.value);
+function forwardWebSocketOnce({ request, socket, head, key, config, route }) {
+  const target = targetUrl(config.browserlessUrl, `${route.pathname}${route.search}`, key.value);
   const client = clientFor(target);
   return new Promise((resolve, reject) => {
-    const headers = requestOptions(target, request, key.value).headers;
+    const headers = requestOptions(target, request, key.value, undefined, 'browserless').headers;
     headers.connection = 'Upgrade';
     headers.upgrade = 'websocket';
-    const upstreamRequest = client.request({ ...requestOptions(target, request, key.value), headers });
+    const upstreamRequest = client.request(
+      { ...requestOptions(target, request, key.value, undefined, 'browserless'), headers },
+    );
     upstreamRequest.on('upgrade', (upstreamResponse, upstreamSocket, upstreamHead) => {
       let raw = rawStatusLine(upstreamResponse);
       for (const [name, value] of Object.entries(upstreamResponse.headers)) {
@@ -245,7 +404,7 @@ function forwardWebSocketOnce({ request, socket, head, key, config }) {
       if (head?.length) upstreamSocket.write(head);
       socket.pipe(upstreamSocket);
       upstreamSocket.pipe(socket);
-      resolve({ retryable: false });
+      resolve({ retryable: false, statusCode: upstreamResponse.statusCode });
     });
     upstreamRequest.on('response', async (upstreamResponse) => {
       try {
@@ -268,4 +427,4 @@ function forwardWebSocketOnce({ request, socket, head, key, config }) {
   });
 }
 
-export { RETRYABLE_STATUS_CODES };
+export { RETRYABLE_STATUS_CODES, BROWSERLESS_RETRYABLE_STATUS_CODES, EXA_RETRYABLE_STATUS_CODES };

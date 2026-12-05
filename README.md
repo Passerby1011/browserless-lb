@@ -1,6 +1,6 @@
-# Browserless Key Balancer
+# Browserless + Exa Key Balancer
 
-一个小型 Browserless API Key 负载均衡代理。它不创建浏览器，只负责把请求轮询转发到 Browserless，并在临时失败时自动重试。
+一个小型 Browserless / Exa API Key 负载均衡代理。它不创建浏览器，只负责把请求轮询转发到 Browserless 或 Exa，并在临时失败时自动重试。
 
 ## 工作方式
 
@@ -35,6 +35,54 @@ MAX_REQUEST_BODY_MB=32
 
 不要把真实 Key 提交到 Git；可参考 `.env.example`。
 
+## Exa 代理
+
+同一个进程可以同时代理 Browserless 与 Exa。`BROWSERLESS_KEYS` 和 `EXA_KEYS` 至少配置一个；只配置 Exa 时也能正常启动。
+
+### 环境变量
+
+| 变量 | 必填 | 默认值 | 说明 |
+|---|---|---|---|
+| `EXA_KEYS` | 与 `BROWSERLESS_KEYS` 至少一个 | 空 | 逗号或换行分隔的 Exa Key 列表 |
+| `EXA_URL` | 否 | `https://api.exa.ai` | Exa 上游基址，必须是 http/https |
+| `EXA_MAX_RETRIES` | 否 | `MAX_RETRIES` | 首次失败后的重试次数 |
+| `EXA_COOLDOWN_SECONDS` | 否 | `COOLDOWN_SECONDS` | 失败 Key 冷却秒数 |
+| `EXA_UPSTREAM_TIMEOUT_SECONDS` | 否 | `UPSTREAM_TIMEOUT_SECONDS` | 单次上游超时秒数 |
+
+Exa 请求统一使用 `x-api-key` 请求头鉴权。客户端带来的 `authorization` 与 `x-api-key` 会先被删除，再注入代理选中的 Exa Key。
+
+### 路径路由
+
+| 客户端路径 | 上游 |
+|---|---|
+| `/exa/<rest>` | Exa 的 `/<rest>` |
+| `/browserless/<rest>` | Browserless 的 `/<rest>` |
+| 旧路径如 `/content`、`/scrape`、`/chrome` | Browserless，路径不变 |
+| `/exa` 或 `/exa/` | 返回 404 JSON，提示改用 `/exa/search` 等 |
+
+查询参数 `token` 只用于代理鉴权，转发前会删除；Browserless 会重新写入所选 Key 的 `token`，Exa 不会把 `token` 发给上游。
+
+```bash
+curl -X POST "http://localhost:3000/exa/search?token=YOUR_PROXY_AUTH_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "query": "latest AI news",
+    "type": "auto",
+    "contents": { "text": { "maxCharacters": 1000 }, "highlights": true }
+  }'
+```
+
+`POST /exa/contents`、`POST /exa/answer`、`POST /exa/chat/completions` 等端点使用同样的 `/exa/<rest>` 规则。`/exa/answer` 设置 `"stream": true` 时，代理会继续流式转发，不会整段缓冲破坏 SSE。
+
+### 重试与限制
+
+- Exa 可重试状态码：`408/425/429/500/502/503/504`，以及表示 Key 不可用的 `401/402/403`。失败 Key 进入冷却，换下一把 Key 重试；全部失败后透传最后一次上游响应。
+- `400/404/410/422` 等不重试，状态码和响应体原样透传。已下线的 `/research/*` 返回 `410` 时同样原样返回。
+- `POST /findSimilar` 已被 Exa 官方废弃，请改用 `POST /search` 的描述性 `query`。
+- Exa 没有公开的账号用量接口。`/usage` 与 `/ui` 中的 Exa 计数来自代理进程内统计，重启清零；Vercel 多实例部署时各自统计，不保证全局一致。
+- WebSocket 只支持 Browserless。`/exa/*` 的 Upgrade 请求返回 `501` 并关闭连接。
+- Vercel 函数最大执行时间为 60 秒，长时间 Exa 请求仍受此限制。
+
 ## Docker 部署
 
 ```bash
@@ -65,6 +113,14 @@ curl -X POST "http://localhost:3000/scrape?token=YOUR_PROXY_AUTH_TOKEN" \
 ```text
 GET http://localhost:3000/healthz?token=YOUR_PROXY_AUTH_TOKEN
 ```
+
+配置了 `EXA_KEYS` 时，`/healthz` 会在原有 `keys` 之外追加：
+
+```json
+{ "exa": { "configured": true, "keys": [{ "id": 0, "coolingDown": false, "cooldownRemainingMs": 0 }] } }
+```
+
+未配置 Exa 时不会出现 `exa` 字段，原有 Browserless 返回形状保持不变。
 
 ## Web UI 与用量查询
 
@@ -100,6 +156,8 @@ GET http://localhost:3000/api/usage?token=YOUR_PROXY_AUTH_TOKEN
 ```
 
 `masked` 是脱敏后的 Key（完整 Key 不会返回给浏览器）；`usage.json` 会过滤掉响应中的 token/secret 字段。
+
+配置 Exa 后，`/usage` 还会返回 `exa` 分区：`{ "configured": true, "keys": [{ "id", "masked", "coolingDown", "cooldownRemainingMs", "stats": { "attempts", "successes", "failures", "lastStatusCode", "lastError", "lastUsedAt", "lastFailureAt" } }] }`。未配置时返回 `{ "configured": false, "keys": [] }`，顶层 Browserless `keys` 形状不变。
 
 - 用量默认查询 `https://api.browserless.io/v1/account/usage`，可用 `USAGE_API_URL` 覆盖（例如本地测试时指向假上游）。
 - 每次刷新会为每个 Key 各调用一次 Usage API，结果按 `USAGE_CACHE_SECONDS`（默认 30 秒）缓存，避免频繁刷新打爆账号接口。
@@ -153,6 +211,11 @@ MAX_REQUEST_BODY_MB
 USAGE_API_URL
 USAGE_TIMEOUT_SECONDS
 USAGE_CACHE_SECONDS
+EXA_KEYS
+EXA_URL
+EXA_MAX_RETRIES
+EXA_COOLDOWN_SECONDS
+EXA_UPSTREAM_TIMEOUT_SECONDS
 ```
 
 Vercel 部署后可直接沿用 Browserless 原始路径；`/api` 前缀也兼容：

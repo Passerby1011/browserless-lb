@@ -2,7 +2,7 @@ import http from 'node:http';
 import { pathToFileURL } from 'node:url';
 import { loadConfig } from '../src/config.js';
 import { KeyPool } from '../src/scheduler.js';
-import { forwardHttp, forwardWebSocket, readBody } from '../src/proxy.js';
+import { forwardHttp, forwardWebSocket, readBody, resolveRoute } from '../src/proxy.js';
 import { isAuthorized, sendUnauthorized, unauthorizedSocket } from '../src/auth.js';
 import { fetchUsageForKeys, maskKey } from '../src/usage.js';
 import { renderUsagePage } from '../src/ui.js';
@@ -34,22 +34,49 @@ function sendHtml(response, html) {
   response.end(html);
 }
 
-async function usagePayload(pool, config) {
-  const results = await fetchUsageForKeys(pool.keys, usageDefaults(config));
+function exaUsagePayload(exaPool) {
+  if (!exaPool) return { configured: false, keys: [] };
   return {
-    generatedAt: new Date().toISOString(),
-    keys: pool.keys.map((key, index) => ({
-      id: key.id,
-      masked: maskKey(key.value),
-      coolingDown: key.cooldownUntil > Date.now(),
-      cooldownRemainingMs: Math.max(0, key.cooldownUntil - Date.now()),
-      usage: results[index] ?? { ok: false, error: 'no result' },
+    configured: true,
+    keys: exaPool.statusWithStats().map((entry) => ({
+      id: entry.id,
+      masked: maskKey(exaPool.keys[entry.id].value),
+      coolingDown: entry.coolingDown,
+      cooldownRemainingMs: entry.cooldownRemainingMs,
+      stats: entry.stats,
     })),
   };
 }
 
+async function usagePayload(browserlessPool, exaPool, config) {
+  const results = await fetchUsageForKeys(
+    browserlessPool ? browserlessPool.keys : [],
+    usageDefaults(config),
+  );
+  return {
+    generatedAt: new Date().toISOString(),
+    keys: browserlessPool
+      ? browserlessPool.keys.map((key, index) => ({
+        id: key.id,
+        masked: maskKey(key.value),
+        coolingDown: key.cooldownUntil > Date.now(),
+        cooldownRemainingMs: Math.max(0, key.cooldownUntil - Date.now()),
+        usage: results[index] ?? { ok: false, error: 'no result' },
+      }))
+      : [],
+    exa: exaUsagePayload(exaPool),
+  };
+}
+
 export function createServer(config, logger = console) {
-  const pool = new KeyPool(config.keys, config.cooldownMs);
+  const browserlessPool = config.keys.length > 0
+    ? new KeyPool(config.keys, config.cooldownMs)
+    : null;
+  const exaKeys = config.exaKeys ?? [];
+  const exaPool = exaKeys.length > 0
+    ? new KeyPool(exaKeys, config.exaCooldownMs ?? config.cooldownMs, 'Exa')
+    : null;
+
   const server = http.createServer(async (request, response) => {
     if (!isAuthorized(request.url, config.proxyAuthToken)) {
       sendUnauthorized(response);
@@ -58,41 +85,36 @@ export function createServer(config, logger = console) {
 
     const requestPath = new URL(request.url || '/', 'http://browserless-lb.local').pathname;
     if (requestPath === '/healthz' && request.method === 'GET') {
-      const payload = JSON.stringify({ ok: true, keys: pool.status() });
-      response.writeHead(200, {
-        'content-type': 'application/json; charset=utf-8',
-        'content-length': Buffer.byteLength(payload),
-      });
-      response.end(payload);
+      const payload = { ok: true, keys: browserlessPool ? browserlessPool.status() : [] };
+      if (exaPool) payload.exa = { configured: true, keys: exaPool.status() };
+      sendJson(response, 200, payload);
       return;
     }
 
     if ((requestPath === '/ui' || requestPath === '/') && request.method === 'GET') {
-      sendHtml(response, renderUsagePage());
+      sendHtml(response, renderUsagePage({ exaConfigured: Boolean(exaPool) }));
       return;
     }
 
     if ((requestPath === '/api/usage' || requestPath === '/usage') && request.method === 'GET') {
       try {
-        sendJson(response, 200, await usagePayload(pool, config));
+        sendJson(response, 200, await usagePayload(browserlessPool, exaPool, config));
       } catch (error) {
         sendJson(response, error.statusCode ?? 502, { error: error.message });
       }
       return;
     }
 
+    const route = resolveRoute(request.url);
+    const pool = route.service === 'exa' ? exaPool : browserlessPool;
+
     try {
       const body = await readBody(request, config.maxRequestBodyBytes);
-      await forwardHttp({ request, response, body, pool, config, logger });
+      await forwardHttp({ request, response, body, pool, config, logger, route });
     } catch (error) {
       if (!response.headersSent) {
         const statusCode = error.statusCode ?? 400;
-        const payload = JSON.stringify({ error: error.message });
-        response.writeHead(statusCode, {
-          'content-type': 'application/json; charset=utf-8',
-          'content-length': Buffer.byteLength(payload),
-        });
-        response.end(payload);
+        sendJson(response, statusCode, { error: error.message });
       } else {
         response.destroy(error);
       }
@@ -105,7 +127,16 @@ export function createServer(config, logger = console) {
       return;
     }
 
-    forwardWebSocket({ request, socket, head, pool, config, logger }).catch((error) => {
+    const route = resolveRoute(request.url);
+    forwardWebSocket({
+      request,
+      socket,
+      head,
+      pool: route.service === 'exa' ? null : browserlessPool,
+      config,
+      logger,
+      route,
+    }).catch((error) => {
       logger.error?.(error);
       socket.destroy();
     });
@@ -121,6 +152,9 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     server.listen(config.port, () => {
       console.log(`Browserless key balancer listening on :${config.port}`);
       console.log(`Upstream: ${config.browserlessUrl.origin}; keys: ${config.keys.length}; max retries: ${config.maxRetries}; cooldown: ${config.cooldownMs / 1000}s`);
+      if (config.exaKeys.length > 0) {
+        console.log(`Exa upstream: ${config.exaUrl.origin}; keys: ${config.exaKeys.length}; max retries: ${config.exaMaxRetries}; cooldown: ${config.exaCooldownMs / 1000}s`);
+      }
     });
 
     const shutdown = () => server.close(() => process.exit(0));

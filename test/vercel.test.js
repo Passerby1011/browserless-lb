@@ -106,6 +106,86 @@ test('serves per-key usage JSON from a Vercel function', async () => {
   assert.equal('token' in data.keys[0].usage.json, false);
 });
 
+test('maps Vercel Exa paths back to Exa paths', () => {
+  assert.equal(browserlessRequestUrl({ url: '/api/proxy?__proxy_path=exa/search&token=ignored' }), '/exa/search?token=ignored');
+  assert.equal(browserlessRequestUrl({ url: '/api/proxy.js?__proxy_path=/exa/contents&token=ignored' }), '/exa/contents?token=ignored');
+  assert.equal(browserlessRequestUrl({ url: '/api/proxy?__proxy_path=exa&token=ignored' }), '/exa?token=ignored');
+});
+
+test('forwards Exa requests from a Vercel function with the Exa key header', async (t) => {
+  const seen = {};
+  const upstream = http.createServer(async (request, response) => {
+    for await (const chunk of request) {
+      seen.body = (seen.body ?? '') + chunk.toString();
+    }
+    seen.method = request.method;
+    seen.url = request.url;
+    seen.apiKey = request.headers['x-api-key'];
+    seen.authorization = request.headers.authorization;
+    response.writeHead(200, { 'content-type': 'application/json' });
+    response.end('{"results":["vercel-exa"]}');
+  });
+  upstream.listen(0, '127.0.0.1');
+  await once(upstream, 'listening');
+  t.after(() => upstream.close());
+
+  const original = {
+    EXA_KEYS: process.env.EXA_KEYS,
+    EXA_URL: process.env.EXA_URL,
+    EXA_MAX_RETRIES: process.env.EXA_MAX_RETRIES,
+    EXA_COOLDOWN_SECONDS: process.env.EXA_COOLDOWN_SECONDS,
+    EXA_UPSTREAM_TIMEOUT_SECONDS: process.env.EXA_UPSTREAM_TIMEOUT_SECONDS,
+  };
+  process.env.EXA_KEYS = 'vercel_exa_key_one,vercel_exa_key_two';
+  process.env.EXA_URL = `http://127.0.0.1:${upstream.address().port}`;
+  process.env.EXA_MAX_RETRIES = '0';
+  process.env.EXA_COOLDOWN_SECONDS = '5';
+  process.env.EXA_UPSTREAM_TIMEOUT_SECONDS = '2';
+
+  const moduleUrl = new URL('../api/proxy.js', import.meta.url);
+  moduleUrl.searchParams.set('cacheBust', `exa-${Date.now()}`);
+  const freshModule = await import(moduleUrl);
+  const result = { chunks: [] };
+  const response = new Writable({
+    write(chunk, _encoding, callback) {
+      result.chunks.push(Buffer.from(chunk));
+      callback();
+    },
+  });
+  response.headersSent = false;
+  response.writeHead = (statusCode, headers) => {
+    result.statusCode = statusCode;
+    result.headers = headers;
+    response.headersSent = true;
+  };
+
+  try {
+    await freshModule.default({
+      method: 'POST',
+      url: '/api/proxy.js?__proxy_path=/exa/search&token=vercel_proxy_secret',
+      headers: {
+        'content-type': 'application/json',
+        authorization: 'Bearer client_side_secret',
+        'x-api-key': 'client_side_key',
+      },
+      body: { query: 'stub', type: 'auto' },
+    }, response);
+  } finally {
+    for (const [name, value] of Object.entries(original)) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+  }
+
+  assert.equal(result.statusCode, 200);
+  assert.equal(Buffer.concat(result.chunks).toString(), '{"results":["vercel-exa"]}');
+  assert.equal(seen.method, 'POST');
+  assert.equal(seen.url, '/search');
+  assert.equal(seen.apiKey, 'vercel_exa_key_one');
+  assert.equal(seen.authorization, undefined);
+  assert.equal(seen.body, '{"query":"stub","type":"auto"}');
+});
+
 test('keeps a REST path and JSON body when forwarding from Vercel', async (t) => {
   const received = {};
   const upstream = http.createServer(async (request, response) => {

@@ -1,4 +1,5 @@
-export function renderUsagePage() {
+export function renderUsagePage(options = {}) {
+  const exaConfigured = Boolean(options.exaConfigured);
   return `<!doctype html>
 <html lang="zh-CN">
 <head>
@@ -27,6 +28,9 @@ export function renderUsagePage() {
   <p id="meta">Loading…</p>
   <div id="keys"></div>
   <p class="note">用量来自 Browserless 账号级 Usage API（默认 <code>api.browserless.io/v1/account/usage</code>）。同一账号下的多个 Key 会显示相同的用量。</p>
+  <h2>Exa</h2>
+  <p class="note">Exa 无公开用量接口，计数为代理进程内统计，重启清零；Vercel 多实例各自统计。</p>
+  <div id="exa">${exaConfigured ? '' : '<p class="note">未配置 Exa。设置 <code>EXA_KEYS</code> 后会出现 Exa Key 分区。</p>'}</div>
   <script>
     const token = new URLSearchParams(location.search).get('token');
     if (!token) {
@@ -81,6 +85,34 @@ export function renderUsagePage() {
         document.getElementById('keys').innerHTML =
           '<table><thead><tr><th>#</th><th>Key</th><th>状态</th><th>用量查询</th><th>详情</th></tr></thead>' +
           '<tbody>' + rows + '</tbody></table>';
+
+        const exa = data.exa || { configured: false, keys: [] };
+        const exaBox = document.getElementById('exa');
+        if (!exa.configured) {
+          exaBox.innerHTML = '<p class="note">未配置 Exa。设置 <code>EXA_KEYS</code> 后会出现 Exa Key 分区。</p>';
+        } else {
+          const exaRows = exa.keys.map((k) => {
+            const s = k.stats || {};
+            const cooldown = k.coolingDown
+              ? '冷却中 ' + Math.ceil((k.cooldownRemainingMs || 0) / 1000) + 's'
+              : '正常';
+            const lastStatus = s.lastStatusCode == null ? '-' : s.lastStatusCode;
+            const lastError = s.lastError ? esc(s.lastError) : '-';
+            return '<tr>' +
+              '<td>#' + k.id + '</td>' +
+              '<td><code>' + esc(k.masked) + '</code></td>' +
+              '<td>' + cooldown + '</td>' +
+              '<td>' + (s.attempts || 0) + '</td>' +
+              '<td>' + (s.successes || 0) + '</td>' +
+              '<td>' + (s.failures || 0) + '</td>' +
+              '<td>' + lastStatus + '</td>' +
+              '<td>' + lastError + '</td>' +
+              '</tr>';
+          }).join('');
+          exaBox.innerHTML =
+            '<table><thead><tr><th>#</th><th>Key</th><th>状态</th><th>尝试</th><th>成功</th><th>失败</th><th>最后状态</th><th>最后错误</th></tr></thead>' +
+            '<tbody>' + exaRows + '</tbody></table>';
+        }
       }
 
       refresh();

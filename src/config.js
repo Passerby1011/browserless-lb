@@ -7,15 +7,34 @@ function positiveInt(value, fallback, name) {
   return parsed;
 }
 
-export function loadConfig(env = process.env) {
-  const rawKeys = env.BROWSERLESS_KEYS ?? env.BROWSERLESS_API_KEYS ?? '';
-  const keys = rawKeys
+function parseKeys(rawValue) {
+  return String(rawValue ?? '')
     .split(/[\s,\r\n]+/)
     .map((key) => key.trim())
     .filter(Boolean);
+}
 
-  if (keys.length === 0) {
-    throw new Error('Set BROWSERLESS_KEYS to a comma- or newline-separated list of API keys');
+function parseHttpUrl(rawValue, name, fallback) {
+  const value = rawValue ?? fallback;
+  let parsed;
+  try {
+    parsed = new URL(value);
+  } catch {
+    throw new Error(`${name} must be a valid http(s) URL`);
+  }
+  if (!['http:', 'https:'].includes(parsed.protocol)) {
+    throw new Error(`${name} must use http or https`);
+  }
+  return parsed;
+}
+
+export function loadConfig(env = process.env) {
+  const rawKeys = env.BROWSERLESS_KEYS ?? env.BROWSERLESS_API_KEYS ?? '';
+  const keys = parseKeys(rawKeys);
+  const exaKeys = parseKeys(env.EXA_KEYS);
+
+  if (keys.length === 0 && exaKeys.length === 0) {
+    throw new Error('Set BROWSERLESS_KEYS or EXA_KEYS to a comma- or newline-separated list of API keys');
   }
 
   const proxyAuthToken = env.PROXY_AUTH_TOKEN?.trim();
@@ -23,39 +42,43 @@ export function loadConfig(env = process.env) {
     throw new Error('Set PROXY_AUTH_TOKEN to protect the proxy endpoint');
   }
 
-  const browserlessUrl = env.BROWSERLESS_URL ?? 'https://production-sfo.browserless.io';
-  let parsedUrl;
-  try {
-    parsedUrl = new URL(browserlessUrl);
-  } catch {
-    throw new Error('BROWSERLESS_URL must be a valid http(s) URL');
-  }
-  if (!['http:', 'https:'].includes(parsedUrl.protocol)) {
-    throw new Error('BROWSERLESS_URL must use http or https');
-  }
+  const browserlessUrl = parseHttpUrl(
+    env.BROWSERLESS_URL,
+    'BROWSERLESS_URL',
+    'https://production-sfo.browserless.io',
+  );
+  const exaUrl = parseHttpUrl(env.EXA_URL, 'EXA_URL', 'https://api.exa.ai');
 
-  const usageApiUrl = env.USAGE_API_URL ?? 'https://api.browserless.io/v1/account/usage';
-  let parsedUsageUrl;
-  try {
-    parsedUsageUrl = new URL(usageApiUrl);
-  } catch {
-    throw new Error('USAGE_API_URL must be a valid http(s) URL');
-  }
-  if (!['http:', 'https:'].includes(parsedUsageUrl.protocol)) {
-    throw new Error('USAGE_API_URL must use http or https');
-  }
+  const usageApiUrl = parseHttpUrl(
+    env.USAGE_API_URL,
+    'USAGE_API_URL',
+    'https://api.browserless.io/v1/account/usage',
+  );
+
+  const maxRetries = positiveInt(env.MAX_RETRIES, 2, 'MAX_RETRIES');
+  const cooldownSeconds = positiveInt(env.COOLDOWN_SECONDS, 30, 'COOLDOWN_SECONDS');
+  const upstreamTimeoutSeconds = positiveInt(env.UPSTREAM_TIMEOUT_SECONDS, 120, 'UPSTREAM_TIMEOUT_SECONDS');
 
   return {
     port: positiveInt(env.PORT, 3000, 'PORT'),
-    browserlessUrl: parsedUrl,
+    browserlessUrl,
     keys,
     proxyAuthToken,
-    maxRetries: positiveInt(env.MAX_RETRIES, 2, 'MAX_RETRIES'),
-    cooldownMs: positiveInt(env.COOLDOWN_SECONDS, 30, 'COOLDOWN_SECONDS') * 1000,
-    upstreamTimeoutMs: positiveInt(env.UPSTREAM_TIMEOUT_SECONDS, 120, 'UPSTREAM_TIMEOUT_SECONDS') * 1000,
+    maxRetries,
+    cooldownMs: cooldownSeconds * 1000,
+    upstreamTimeoutMs: upstreamTimeoutSeconds * 1000,
     maxRequestBodyBytes: positiveInt(env.MAX_REQUEST_BODY_MB, 32, 'MAX_REQUEST_BODY_MB') * 1024 * 1024,
-    usageApiUrl: parsedUsageUrl,
+    usageApiUrl,
     usageTimeoutMs: positiveInt(env.USAGE_TIMEOUT_SECONDS, 10, 'USAGE_TIMEOUT_SECONDS') * 1000,
     usageCacheMs: positiveInt(env.USAGE_CACHE_SECONDS, 30, 'USAGE_CACHE_SECONDS') * 1000,
+    exaKeys,
+    exaUrl,
+    exaMaxRetries: positiveInt(env.EXA_MAX_RETRIES, maxRetries, 'EXA_MAX_RETRIES'),
+    exaCooldownMs: positiveInt(env.EXA_COOLDOWN_SECONDS, cooldownSeconds, 'EXA_COOLDOWN_SECONDS') * 1000,
+    exaUpstreamTimeoutMs: positiveInt(
+      env.EXA_UPSTREAM_TIMEOUT_SECONDS,
+      upstreamTimeoutSeconds,
+      'EXA_UPSTREAM_TIMEOUT_SECONDS',
+    ) * 1000,
   };
 }
