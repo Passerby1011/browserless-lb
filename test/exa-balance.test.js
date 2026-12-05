@@ -55,6 +55,7 @@ test('reads dashboard credits with isolated Cookie header and normalizes expirin
           { amountUsd: 1000, expiresAt: '2027-01-01T00:00:00.000Z' },
           { amount_usd: 500, expires_at: '2028-01-01T00:00:00.000Z' },
           { amount: 250, expiresAt: '2027-06-01T00:00:00.000Z' },
+          { balanceCents: 1000, expiresAt: '2027-09-01T00:00:00.000Z' },
           { amountUsd: 'not-a-number', expiresAt: '2027-02-01T00:00:00.000Z' },
           { amountUsd: 1 },
           { expiresAt: '2027-03-01T00:00:00.000Z' },
@@ -83,6 +84,7 @@ test('reads dashboard credits with isolated Cookie header and normalizes expirin
     { amountUsd: 1000, expiresAt: '2027-01-01T00:00:00.000Z' },
     { amountUsd: 500, expiresAt: '2028-01-01T00:00:00.000Z' },
     { amountUsd: 250, expiresAt: '2027-06-01T00:00:00.000Z' },
+    { amountUsd: 10, expiresAt: '2027-09-01T00:00:00.000Z' },
   ]);
   assert.equal(result.generatedAt, null);
   assert.equal(result.error, null);

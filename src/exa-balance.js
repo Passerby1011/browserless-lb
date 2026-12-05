@@ -39,12 +39,16 @@ function firstString(object, names) {
   return null;
 }
 
-function normalizeExpiring(items, amountNames, expiresNames) {
+function normalizeExpiring(items, amountNames, expiresNames, centsNames = []) {
   if (!Array.isArray(items)) return [];
   const output = [];
   for (const item of items) {
     if (!item || typeof item !== 'object') continue;
-    const amountUsd = firstFiniteNumber(item, amountNames);
+    let amountUsd = firstFiniteNumber(item, amountNames);
+    if (amountUsd === null) {
+      const amountCents = firstFiniteNumber(item, centsNames);
+      if (amountCents !== null) amountUsd = amountCents / 100;
+    }
     const expiresAt = firstString(item, expiresNames);
     if (amountUsd === null || expiresAt === null) continue;
     output.push({ amountUsd, expiresAt });
@@ -127,6 +131,7 @@ async function resolveExaBalance(config, dashboardUrl, teamUrl, cookie, serviceK
             response.data.expiringCredits,
             ['amountUsd', 'amount_usd', 'amount'],
             ['expiresAt', 'expires_at'],
+            ['balanceCents', 'balance_cents'],
           ),
           generatedAt: null,
           fetchedAt,
