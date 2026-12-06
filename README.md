@@ -154,6 +154,8 @@ http://localhost:3000/ui?token=YOUR_PROXY_AUTH_TOKEN
 
 页面展示每个 Key 的当前状态（是否冷却中）和账号用量，每 30 秒自动刷新。`/` 根路径也返回同一页面。
 
+页面是 Linear 风格的监控面板：深/浅色切换、顶部三张 KPI、Browserless Key 表、Exa 余额卡与 Key 表、Token 输入卡片；窄屏自动收成单列，表格可横向滚动。动态字段（Key 掩码、错误、来源）都做 HTML 转义。
+
 对应的 JSON 接口（可用于自己对接监控）：
 
 ```text

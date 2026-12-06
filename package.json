@@ -1,6 +1,6 @@
 {
   "name": "browserless-key-balancer",
-  "version": "1.1.1",
+  "version": "1.1.2",
   "private": true,
   "description": "A small HTTP/WebSocket load balancer for Browserless and Exa API keys.",
   "type": "module",
